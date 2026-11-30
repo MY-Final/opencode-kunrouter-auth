@@ -62,7 +62,7 @@ magpie plugin login kunrouter
 
 路由按站点的 `billing_preference` 选择钱包或可用订阅：同一订阅的窗口同时约束，多个订阅择可用者。“仅订阅”不被零钱包阻断，“仅钱包”不受订阅窗口限制；订阅优先时，只要存在禁止钱包兜底的有效套餐，就遵循该限制。其余额度作为明细展示，不参与宿主的 AND 判断。
 
-模型发现返回完整能力信息，Codex 可据此显示推理强度选择。优先使用接口的 `supported_reasoning_levels` / `reasoning_levels`；GPT-5、GPT-6 系列别名未提供档位时使用 `low`、`medium`、`high`、`xhigh`，接口明确声明不支持推理时不提供档位。实际支持范围仍由上游决定。
+模型发现返回完整能力信息，Codex 可据此显示推理强度选择。优先使用接口的 `supported_reasoning_levels` / `reasoning_levels`；接口没给档位时，GPT-5.6 起的 Sol / Astra / Terra / Luna 和 GPT-6 系列按 Codex 自己的目录给 `low`、`medium`、`high`、`xhigh`、`max`（GPT-5.5 及更早停在 `xhigh`），其余 GPT 模型用前四档；接口明确声明不支持推理时不提供档位。Codex 的 **Ultra** 不是 API 的档位（上游收到 `ultra` 直接报错，本站实测 502），由 Magpie 自己给这些家族在 `max` 之上加上、发出时仍按 `max`，所以这里不列。实际支持范围仍由上游决定。
 
 每次宿主调用模型发现都会重新请求列表，并遵循「走直连域名」选项。Magpie 可能先显示持久缓存，何时再次调用发现由宿主控制；插件自身无法保证每次打开供应商面板都立即刷新。需要立即更新时使用「重新获取模型」。
 

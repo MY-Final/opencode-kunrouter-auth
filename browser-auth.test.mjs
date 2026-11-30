@@ -528,7 +528,8 @@ globalThis.fetch = async (url) => {
 const modelAuth = { auth: { type: "api", key: "sk-model-test" } }
 const discovered = await usageHooks.provider.models({ models: {} }, modelAuth)
 assert.equal(discovered["gpt-6.1-sol"].capabilities.reasoning, true)
-assert.deepEqual(Object.keys(discovered["gpt-6.1-sol"].variants), ["low", "medium", "high", "xhigh"])
+// GPT-5.6 起（含 GPT-6）的 API 收 reasoning_effort 到 max；Codex 的 Ultra 由 Magpie 加。
+assert.deepEqual(Object.keys(discovered["gpt-6.1-sol"].variants), ["low", "medium", "high", "xhigh", "max"])
 assert.equal(discovered["gpt-6.1-sol"].variants.high.reasoningEffort, "high")
 assert.equal(discovered["plain-chat"].capabilities.reasoning, false)
 assert.deepEqual(Object.keys(discovered["custom-thinker"].variants), ["low", "high"])

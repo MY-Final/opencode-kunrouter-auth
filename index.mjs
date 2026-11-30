@@ -652,6 +652,24 @@ function quotaWindowLabel(seconds) {
   return `${durationLabel(seconds)}额度`
 }
 
+// 站点没声明推理档位时给的兼容档位。以 Codex 自己的目录（models.json）为准：
+// GPT-5.6 起的 Sol / Astra / Terra / Luna 都收 reasoning_effort 到 max，5.5 及
+// 更早停在 xhigh。Codex 选单里的 Ultra 不是 API 的档位——上游收到 "ultra" 直接
+// 502（本站实测），Magpie 会给这些家族自己在 max 之上加上 Ultra，发出去仍是 max，
+// 所以这里不加 ultra。
+function maxEffortCapable(id) {
+  const m = /^gpt-(\d+)(?:\.(\d+))?/i.exec(id)
+  if (!m) return false
+  const major = Number(m[1])
+  const minor = Number(m[2] ?? 0)
+  return major >= 6 || (major === 5 && minor >= 6)
+}
+
+function fallbackEfforts(id) {
+  if (!/^gpt-(?:5|6)(?:[.-]|$)/i.test(id)) return undefined
+  return maxEffortCapable(id) ? ["low", "medium", "high", "xhigh", "max"] : ["low", "medium", "high", "xhigh"]
+}
+
 function modelInfo(model, previous, base, contextFallback) {
   const id = model.id
   const levels = model.supported_reasoning_levels ?? model.reasoning_levels
@@ -659,8 +677,11 @@ function modelInfo(model, previous, base, contextFallback) {
     ? [...new Set(levels.map((level) => typeof level === "string" ? level : level?.effort)
         .filter((level) => typeof level === "string" && level.length > 0))]
     : undefined
-  const efforts = explicit ?? (Object.keys(previous?.variants ?? {}).length ? Object.keys(previous.variants)
-    : /^gpt-(?:5|6)(?:[.-]|$)/i.test(id) ? ["low", "medium", "high", "xhigh"] : undefined)
+  // 站点说了算；没说时 GPT 系列用上面按 Codex 目录写的档位——宿主存着的旧档位
+  // 很多就是本插件上一版给的（停在 xhigh），沿用它等于永远不更新。其余模型仍先
+  // 用宿主已有的档位。
+  const efforts = explicit ?? fallbackEfforts(id)
+    ?? (Object.keys(previous?.variants ?? {}).length ? Object.keys(previous.variants) : undefined)
   const reasoning = model.reasoning ?? model.capabilities?.reasoning
     ?? (efforts ? efforts.length > 0 : previous?.capabilities?.reasoning ?? false)
   const capabilities = {

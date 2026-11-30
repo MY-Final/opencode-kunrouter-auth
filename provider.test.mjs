@@ -241,6 +241,24 @@ test("model discovery consumes advertised limits, modalities and explicit reason
   assert.deepEqual(models.known.variants.high, { custom: true })
 })
 
+test("gpt models the site gives no levels get the ones their API takes, up to max", async () => {
+  const hooks = await plugin()
+  globalThis.fetch = async () => Response.json({ data: [
+    { id: "gpt-6.2-sol" }, { id: "gpt-5.6-sol" }, { id: "gpt-5.5" }, { id: "claude-x" },
+  ] })
+  // 宿主存着上一版给的四个档位：站点没说时按 Codex 的目录重算，不被旧档位冻住。
+  const stale = { variants: { low: {}, medium: {}, high: {}, xhigh: {} } }
+  const models = await hooks.provider.models({ models: { "gpt-6.2-sol": stale } }, { auth })
+  // GPT-5.6 起收 reasoning_effort 到 max；Codex 的 Ultra 由 Magpie 在 max 之上加，
+  // 这里不加 ultra（上游收到 "ultra" 直接 502）。
+  for (const id of ["gpt-6.2-sol", "gpt-5.6-sol"]) {
+    assert.deepEqual(Object.keys(models[id].variants), ["low", "medium", "high", "xhigh", "max"])
+    assert.equal(models[id].capabilities.reasoning, true)
+  }
+  assert.deepEqual(Object.keys(models["gpt-5.5"].variants), ["low", "medium", "high", "xhigh"])
+  assert.deepEqual(models["claude-x"].variants, {})
+})
+
 test("unknown model windows stay unknown in config, discovery and failed discovery", async () => {
   const hooks = await plugin()
   const config = {}

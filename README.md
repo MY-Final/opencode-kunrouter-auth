@@ -42,6 +42,9 @@ magpie plugin login kunrouter
 | `direct_api` | 开 | 模型请求走 `direct.wcnmb.fun`，绕开 Cloudflare 的 100 秒上限；关掉走 `wcnmb.si/v1` |
 | `period_window` | 开 | 显示全部订阅额度和滚动窗口；关掉隐藏辅助明细，仍保留当前参与路由的额度 |
 | `registration_entry` | 开 | 登录页显示注册入口；邀请码不可用时自动隐藏，关掉完全不提注册 |
+| `detect_protocols` | 关 | 站点没在价目表里声明端点时，为每个模型发一次最小真实请求，试出它支持 Chat、Responses、Anthropic 还是 Gemini；会消耗极少量额度 |
+
+四个选项都带英文、繁體中文、日文、德文；标签跟着窗口语言走。
 
 改完选项要重载插件，`config` 里的供应商地址才会跟着变。
 
@@ -53,6 +56,9 @@ magpie plugin login kunrouter
 - **分组**：优先按已知 Key ID 读取，否则分页按遮罩匹配；读不到退回标注的授权快照或账号默认组。
 - **签到**：站点开着 `checkin_enabled` 时每日自动签到。
 - **模型**：从 `/v1/models` 拉，失败保留宿主旧列表并标记 fallback；没有旧列表时使用内置占位模型。
+- **价格**：从站点公开的 `/api/pricing` 读。站点用表达式计费（`billing_mode` 是 `tiered_expr`，本站就是这样）时直接取表达式里的单价：系数本身就是美元 / 每百万 token，再乘账号分组的倍率；按上下文长度分段（如 272K）和分高低峰时段的模型取标准那一档，缓存写分 5/30 分钟与 1 小时两档时取前者。没有表达式的站点按 new-api 的倍率换算（`model_ratio` 1 = $2 / 1M token，输出乘 `completion_ratio`，缓存读/写按 `cache_ratio` / `create_cache_ratio`，站点没给时用 new-api 默认的 1 和 1.25）。授权时存下的分组名对不上价目表的键名时，按 Key 读一次实时分组再算。免费模型标为免费。
+- **协议与模态**：价目表里每个模型的 `supported_endpoint_types` 决定它走 Chat Completions、Responses、Anthropic Messages 还是 Gemini 协议；同一声明里的 `embeddings`、`jina-rerank`、`image-generation`、`openai-video` 和语音端点会写成模型的输入/输出能力，非聊天模型不再混进聊天列表，但仍能被打分、嵌入、语音或画图的路由调到。
+- **价格读不到时**：模型列表照常返回，只是没有价格。按次（`model_price` / `quota_type` 1）、按张（`fixed(…) * image_count`）、按秒计价的模型没有每 token 价，宁可说「无价」也不给一个错的数字；站点限流或超时时保留上一次读到的价目。
 
 路由按站点的 `billing_preference` 选择钱包或可用订阅：同一订阅的窗口同时约束，多个订阅择可用者。“仅订阅”不被零钱包阻断，“仅钱包”不受订阅窗口限制；订阅优先时，只要存在禁止钱包兜底的有效套餐，就遵循该限制。其余额度作为明细展示，不参与宿主的 AND 判断。
 

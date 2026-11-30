@@ -7,6 +7,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { createServer } from "node:http"
 import { homedir, hostname } from "node:os"
+import { cachedPricing, pricingTable } from "./pricing.mjs"
+import { applyEndpoints, applyProtocols, createProtocolDetector, protocolRequest } from "./protocols.mjs"
 
 const PROVIDER = "kunrouter"
 const SITE =
@@ -14,7 +16,7 @@ const SITE =
 const API =
   process.env.KUNROUTER_API?.replace(/\/+$/, "") ||
   "https://direct.wcnmb.fun" // 直连 /v1，不受 CF 超时限制
-const VERSION = "0.8.7"
+const VERSION = "0.10.0"
 const MAGPIE_CLIENT_ID = "magpie"
 const ICON_URL = "https://raw.githubusercontent.com/MY-Final/opencode-kunrouter-auth/main/assets/kunrouter-icon.png"
 // 活动邀请码。改活动时优先用环境变量覆盖，不用改代码发版。
@@ -515,14 +517,52 @@ async function startBrowserAuthorization(signal, options = {}) {
 // /v1/models：只有 sk- 密钥能调，访问令牌到这里是 401。
 async function listModels(apiKey, base = API, signal) {
   const bounded = requestSignal(signal)
+  let used = base
   let res
   try {
     res = await fetch(`${base}/v1/models`, { headers: authHeaders(apiKey), signal: bounded })
   } catch (error) {
     if (base !== API || bounded.aborted || API === SITE) throw error
+    used = SITE
     res = await fetch(`${SITE}/v1/models`, { headers: authHeaders(apiKey), signal: bounded })
   }
-  return { ok: res.ok, status: res.status, res }
+  // base 是真正读到的域名：回退到主站后，协议探测也要探那边。
+  return { ok: res.ok, status: res.status, res, base: used }
+}
+
+// /api/pricing：new-api 公开的价目表，每个模型一行（倍率、表达式、端点声明）。
+// 带上访问令牌时站点会按这个账号的分组给倍率；只填了 sk- 的账号拿到默认分组。
+// 授权时存下的分组名可能和站点现在的键名对不上（改过名、显示名和键名写法不同），
+// 而分组决定的就是乘几倍——猜错就是几倍的误差，所以对不上时按 Key 读一次实时分组。
+async function readPricing({ token, key, keyId, group }, signal) {
+  const res = await fetch(`${SITE}/api/pricing`, {
+    headers: token ? authHeaders(token) : clientHeaders(),
+    signal: requestSignal(signal),
+  })
+  if (!res.ok) return null
+  const body = await res.json().catch(() => null)
+  const ratios = body?.group_ratio
+  const several = ratios && typeof ratios === "object" && Object.keys(ratios).length > 1
+  let live = group
+  if (several && !Object.prototype.hasOwnProperty.call(ratios, group || "") && token && key) {
+    const real = await currentGroup(token, key, keyId, signal)
+    if (real) live = real
+  }
+  return pricingTable(body, { group: live })
+}
+
+// 价目表按「令牌 + 分组」缓存十分钟：换账号、换分组时不会串用别人的倍率，
+// 站点限流或超时时保留上一次读到的价格。
+const pricingReaders = new Map() // "sha256(token)|group" -> cachedPricing
+function pricingFor({ token, key, keyId, group }) {
+  const cacheKey = `${createHash("sha256").update(token || "").digest("hex")}|${keyId || ""}|${group}`
+  let reader = pricingReaders.get(cacheKey)
+  if (!reader) {
+    if (pricingReaders.size > 8) pricingReaders.clear()
+    reader = cachedPricing({ load: (signal) => readPricing({ token, key, keyId, group }, signal) })
+    pricingReaders.set(cacheKey, reader)
+  }
+  return reader
 }
 
 // /api/user/self：余额查这里，也是校验令牌是否还有效的唯一办法。
@@ -753,6 +793,19 @@ export const KunRouterPlugin = async (input) => {
   const apiBase = () => (opt("direct_api", true) ? API : SITE)
   // Magpie 用 0 让目录和用户设置决定窗口；OpenCode 旧版的 0 会关闭自动压缩，保留其兼容默认值。
   const contextFallback = input?.magpie ? baseModel.limit.context : 128000
+  // 协议探活（可选，默认关）：一次探测是一次真实的小请求，
+  // 花掉的钱报进 Magpie 的用量账本，别让「探测」在账单上凭空出现。
+  const detectProtocols = createProtocolDetector({
+    onProbe: (probe) => {
+      try {
+        input?.magpie?.usage?.(PROVIDER, {
+          kind: "protocol_probe", model: probe.model, status: probe.status, ms: probe.ms,
+        })
+      } catch {
+        // 上报失败不影响探测
+      }
+    },
+  })
 
   // 注册入口要先确认邀请码还能用，用不了就别把入口摆出来（#6）。
   // 关掉 registration_entry 开关也能隐藏它（#12）。
@@ -798,6 +851,18 @@ export const KunRouterPlugin = async (input) => {
         label: "走直连域名",
         description:
           "默认走直连域名，避免长请求被 Cloudflare 的 100 秒上限打断；关掉改走主站。",
+        labels: {
+          en: "Use the direct domain",
+          "zh-TW": "走直連網域",
+          ja: "直接ドメインを使う",
+          de: "Direkte Domain verwenden",
+        },
+        descriptions: {
+          en: "Requests go to KunRouter's direct domain by default, so long replies aren't cut off by Cloudflare's 100-second limit. Off uses the main site.",
+          "zh-TW": "預設走直連網域，避免長請求被 Cloudflare 的 100 秒上限打斷；關掉改走主站。",
+          ja: "既定では直接ドメインを使い、長い応答が Cloudflare の 100 秒制限で切れないようにします。オフにすると本サイト経由になります。",
+          de: "Anfragen gehen standardmäßig an KunRouters direkte Domain, damit lange Antworten nicht am 100-Sekunden-Limit von Cloudflare abreißen. Aus: über die Hauptseite.",
+        },
         default: true,
       },
       {
@@ -805,13 +870,64 @@ export const KunRouterPlugin = async (input) => {
         label: "显示订阅额度",
         description:
           "开（默认）：显示全部订阅额度和滚动窗口。关掉隐藏辅助明细，仍保留当前参与路由的额度。",
+        labels: {
+          en: "Show subscription quota",
+          "zh-TW": "顯示訂閱額度",
+          ja: "サブスクリプション枠を表示",
+          de: "Abo-Kontingent anzeigen",
+        },
+        descriptions: {
+          en: "On (default): every subscription allowance and its rolling window. Off hides the extra detail and keeps the allowance routing uses.",
+          "zh-TW": "開（預設）：顯示全部訂閱額度和滾動視窗。關掉隱藏輔助明細，仍保留目前參與路由的額度。",
+          ja: "オン（既定）：すべてのサブスクリプション枠とローリングウィンドウを表示します。オフにすると補助的な内訳を隠し、ルーティングに使う枠だけ残します。",
+          de: "An (Standard): alle Abo-Kontingente und ihr rollierendes Fenster. Aus blendet die Zusatzdetails aus und lässt das Kontingent, das das Routing nutzt.",
+        },
         default: true,
       },
       {
         key: "registration_entry",
         label: "显示注册入口",
         description: "登录页显示注册入口；邀请码不可用时自动隐藏。",
+        labels: {
+          en: "Show the sign-up entry",
+          "zh-TW": "顯示註冊入口",
+          ja: "登録入口を表示",
+          de: "Registrierung anzeigen",
+        },
+        descriptions: {
+          en: "Shows the sign-up entry on the sign-in page; it hides itself when the invite code stops working.",
+          "zh-TW": "登入頁顯示註冊入口；邀請碼不可用時自動隱藏。",
+          ja: "サインインページに登録入口を表示します。招待コードが使えなくなると自動で隠れます。",
+          de: "Zeigt den Registrierungseintrag auf der Anmeldeseite; verschwindet, wenn der Einladungscode nicht mehr gilt.",
+        },
         default: true,
+      },
+      {
+        key: "detect_protocols",
+        label: "探测模型协议",
+        description:
+          "开：对每个模型各发一次很小的真实请求，试出它支持 Chat、Responses、Anthropic 还是 Gemini 协议（会消耗极少量额度）。站点在价目表里声明了端点的模型不用探测。",
+        labels: {
+          en: "Detect model protocols",
+          "zh-TW": "探測模型協定",
+          ja: "モデルのプロトコルを検出",
+          de: "Modellprotokolle erkennen",
+        },
+        descriptions: {
+          en: "On: sends one tiny real request per model to find out whether it speaks Chat, Responses, Anthropic or Gemini (costs a very small amount). Models whose endpoints the site declares in its price list are skipped.",
+          "zh-TW": "開：對每個模型各送一次很小的真實請求，試出它支援 Chat、Responses、Anthropic 還是 Gemini 協定（會消耗極少量額度）。站點在價目表裡宣告了端點的模型不用探測。",
+          ja: "オン：各モデルに小さな実リクエストを 1 回送り、Chat / Responses / Anthropic / Gemini のどれに対応するかを調べます（ごく少量の枠を消費します）。料金表でエンドポイントが宣言されているモデルは対象外です。",
+          de: "An: sendet pro Modell eine winzige echte Anfrage, um Chat, Responses, Anthropic oder Gemini zu erkennen (kostet sehr wenig). Modelle, deren Endpunkte die Preisliste nennt, werden übersprungen.",
+        },
+        confirm:
+          "探测会为每个模型发一次真实的小请求，消耗少量额度。",
+        confirms: {
+          en: "Detection sends one real small request per model, spending a small amount.",
+          "zh-TW": "探測會為每個模型送一次真實的小請求，消耗少量額度。",
+          ja: "検出は各モデルに実際の小さなリクエストを 1 回送るため、少量の枠を消費します。",
+          de: "Die Erkennung sendet pro Modell eine echte kleine Anfrage und verbraucht etwas Guthaben.",
+        },
+        default: false,
       },
     ],
     methods: [
@@ -923,14 +1039,15 @@ export const KunRouterPlugin = async (input) => {
             init?.body == null || typeof init.body === "string" ||
             init.body instanceof Uint8Array || init.body instanceof ArrayBuffer)
           const send = (secret, base) => {
-            const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
-            headers.set("authorization", `Bearer ${secret}`)
-            for (const [k, v] of Object.entries(clientHeaders())) headers.set(k, v)
             // loader 已经用 apiBase 拼好完整 URL，回退时把直连域名换回主站。
             const url = input instanceof Request ? input.url : String(input)
             const target = base === SITE && url.startsWith(`${API}/`)
               ? `${SITE}${url.slice(API.length)}` : url
-            return fetch(input instanceof Request ? new Request(target, input) : target, { ...init, headers })
+            // 每种协议按自己的路径签头：Anthropic 是 x-api-key，Gemini 是
+            // x-goog-api-key 加 /v1beta，其余才是 Bearer。
+            const wire = protocolRequest(target, init?.headers ?? (input instanceof Request ? input.headers : undefined), secret)
+            for (const [k, v] of Object.entries(clientHeaders())) wire.headers.set(k, v)
+            return fetch(input instanceof Request ? new Request(wire.url, input) : wire.url, { ...init, headers: wire.headers })
           }
           let res
           let base = apiBase()
@@ -1209,23 +1326,57 @@ export const KunRouterPlugin = async (input) => {
       const key = apiKeyOf(auth)
       if (!key) return provider.models
       const fallback = () => Object.defineProperty({ ...provider.models }, Symbol.for("magpie.fellBack"), { value: true })
+      const base = apiBase()
+      const token = tokenOf(auth)
+      const group = typeof auth.metadata?.group === "string" ? auth.metadata.group : ""
 
-      let list
-      try {
-        const { res } = await listModels(key, apiBase(), signal)
-        if (!res.ok) return fallback()
-        const body = await res.json()
-        if (!Array.isArray(body?.data)) return fallback()
-        list = body.data
-      } catch {
-        return fallback()
+      // 模型列表和价目表并行读；价目表读不到就是没有价格，不影响模型列表。
+      const [listing, prices] = await Promise.all([
+        (async () => {
+          try {
+            const { res, base: used } = await listModels(key, base, signal)
+            if (!res.ok) return null
+            const body = await res.json()
+            return Array.isArray(body?.data) ? { list: body.data, base: used } : null
+          } catch {
+            return null
+          }
+        })(),
+        pricingFor({ token, key, keyId: auth.metadata?.apiKeyId, group })(signal).catch(() => null),
+      ])
+      if (!listing) return fallback()
+      const list = listing.list
+
+      // 站点没在价目表里声明端点的模型，才需要花钱探活（默认关）。
+      const declared = (m) => prices?.endpoints?.get(m?.id)?.length
+        || (Array.isArray(m?.supported_endpoint_types) && m.supported_endpoint_types.length)
+      let detected = null
+      if (opt("detect_protocols", false)) {
+        const unknown = list.filter((m) => !declared(m))
+        if (unknown.length) detected = await detectProtocols(unknown, key, listing.base, signal)
       }
 
       const out = {}
       for (const m of list) {
         const id = typeof m?.id === "string" ? m.id : ""
         if (!id) continue
-        out[id] = modelInfo(m, provider.models?.[id], apiBase(), contextFallback)
+        let next = modelInfo(m, provider.models?.[id], base, contextFallback)
+        // 站点声明的端点最可信：它同一声明里既有协议（chat / responses /
+        // anthropic / gemini），也有模态（embeddings、tts、图、视频）。
+        const said = prices?.endpoints?.get(id)
+          ?? (Array.isArray(m.supported_endpoint_types) ? m.supported_endpoint_types : undefined)
+        if (said?.length) next = applyEndpoints(next, said, base)
+        else if (detected?.get(id)?.length) next = applyProtocols(next, detected.get(id), base)
+        const cost = prices?.cost?.get(id)
+        if (cost) next = { ...next, cost, free: false }
+        else if (prices?.free?.has(id)) {
+          next = { ...next, cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, free: true }
+        } else if (prices?.unpriced?.has(id)) {
+          // 站点认识这个模型，但没有每 token 价（按次、按张、按秒）：
+          // 不给数字，比给一个错的便宜。
+          next = { ...next, cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, free: false }
+        }
+        out[id] = next
       }
       return out
     },
@@ -1250,6 +1401,10 @@ export const _internal = {
   stableInstallationId,
   startBrowserAuthorization,
   tokenOf,
+  readPricing,
+  pricingFor,
+  // 价目表缓存是进程级的；测试之间换账号换价格时先忘掉它。
+  forgetPricing: () => pricingReaders.clear(),
   DEFAULT_MODELS,
   DEFAULT_QUOTA_PER_UNIT,
 }

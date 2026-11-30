@@ -1,14 +1,27 @@
 {
   "name": "opencode-kunrouter-auth",
-  "version": "0.8.7",
+  "version": "0.10.0",
   "description": "KunRouter (wcnmb.si) provider for OpenCode and magpie — browser sign-in, wallet and subscription quota, daily check-in",
   "type": "module",
   "main": "./index.mjs",
   "scripts": {
-    "test": "node browser-auth.test.mjs && node --test provider.test.mjs"
+    "test": "node browser-auth.test.mjs && node --test provider.test.mjs protocols.test.mjs pricing.test.mjs"
   },
-  "files": ["index.mjs", "README.md", "CHANGELOG.md", "assets/kunrouter-icon.png"],
-  "keywords": ["opencode", "opencode-plugin", "magpie", "kunrouter", "new-api"],
+  "files": [
+    "index.mjs",
+    "protocols.mjs",
+    "pricing.mjs",
+    "README.md",
+    "CHANGELOG.md",
+    "assets/kunrouter-icon.png"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "kunrouter",
+    "new-api"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

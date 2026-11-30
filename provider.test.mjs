@@ -1,10 +1,12 @@
 import assert from "node:assert/strict"
-import { test, after } from "node:test"
+import { test, after, beforeEach } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { KunRouterPlugin, _internal } from "./index.mjs"
 
 const realFetch = globalThis.fetch
 after(() => { globalThis.fetch = realFetch })
+// 价目表是进程级缓存：每个测试从干净的缓存开始，别拿到上一个测试的价格。
+beforeEach(() => _internal.forgetPricing())
 const auth = { type: "api", key: "sk-abcdefghijkl", metadata: { accessToken: "pat-test", group: "old-group" } }
 const getAuth = async () => auth
 const plugin = (options = {}) => KunRouterPlugin({ magpie: { option: (_, key) => ({ registration_entry: false, ...options })[key] } })
@@ -324,6 +326,7 @@ test("model verification and discovery use selected domain, with one network fal
   assert.equal(paths.filter((url) => url.endsWith("/v1/models")).every((url) => url.startsWith("https://wcnmb.si/")), true)
   paths.length = 0
   globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/pricing")) return Response.json({ data: [] })
     paths.push(String(url))
     if (String(url).startsWith("https://direct.wcnmb.fun")) throw new Error("DNS unavailable")
     return Response.json({ data: [{ id: "current" }] })
@@ -336,7 +339,9 @@ test("cancelled discovery and model requests never retry another domain", async 
   const hooks = await plugin()
   const controller = new AbortController()
   let hits = 0
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (url) => {
+    // 价目表与模型列表并行：这里只数模型列表的请求。
+    if (String(url).endsWith("/api/pricing")) return Response.json({ data: [] })
     hits++
     controller.abort()
     throw controller.signal.reason
@@ -401,4 +406,125 @@ test("streaming usage, cached tokens, tool calls and charge fields pass through 
   const result = await loader.fetch("https://direct.wcnmb.fun/v1/chat/completions", { method: "POST", body: "{}" })
   assert.equal(result, response)
   assert.equal(await result.text(), chunks.join(""))
+})
+
+test("model discovery takes prices, endpoint protocols and free models from the site's price list", async () => {
+  const paths = []
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    paths.push(path)
+    if (path === "/v1/models") return Response.json({ data: [
+      { id: "chat-model" }, { id: "native-model" }, { id: "free-model" }, { id: "draw-model" }, { id: "per-call-model" },
+    ] })
+    if (path === "/api/pricing") return Response.json({ success: true, group_ratio: { default: 1 }, data: [
+      { model_name: "chat-model", model_ratio: 1, completion_ratio: 2, supported_endpoint_types: ["openai"] },
+      { model_name: "native-model", model_ratio: 0.5, supported_endpoint_types: ["anthropic"] },
+      { model_name: "free-model", model_ratio: 0 },
+      { model_name: "draw-model", model_ratio: 1, supported_endpoint_types: ["image-generation"] },
+      { model_name: "per-call-model", model_price: 0.1, quota_type: 1, model_ratio: 1 },
+    ] })
+    throw new Error(`unexpected request ${url}`)
+  }
+  const models = await (await plugin()).provider.models({ models: {} }, { auth })
+
+  // model_ratio 1 = $2 / 1M token；输出乘 completion_ratio，缓存默认 1 / 1.25。
+  assert.deepEqual(models["chat-model"].cost, { input: 2, output: 4, cache: { read: 2, write: 2.5 } })
+  assert.equal(models["chat-model"].api.npm, "@ai-sdk/openai-compatible")
+
+  // 站点说这个模型只会 Anthropic：宿主按 Messages 协议去说它。
+  assert.equal(models["native-model"].api.npm, "@ai-sdk/anthropic")
+  assert.deepEqual(models["native-model"].cost, { input: 1, output: 1, cache: { read: 1, write: 1.25 } })
+
+  assert.equal(models["free-model"].free, true)
+  assert.equal(models["free-model"].cost.input, 0)
+
+  // 按张计价的模型离开聊天列表，但没有拿到一个编出来的每 token 价。
+  assert.deepEqual(models["draw-model"].capabilities.output, { text: false, image: true })
+  assert.equal(models["draw-model"].cost.input, 0)
+
+  // 按次计价：认识这个模型，但没有每 token 价。
+  assert.equal(models["per-call-model"].cost.input, 0)
+  assert.equal(models["per-call-model"].cost.output, 0)
+  assert.ok(paths.includes("/api/pricing"))
+})
+
+test("a stale group snapshot is replaced by the key's live group before prices multiply", async () => {
+  const paths = []
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    paths.push(path)
+    if (path === "/v1/models") return Response.json({ data: [{ id: "solo" }] })
+    if (path === "/api/pricing") return Response.json({
+      success: true,
+      group_ratio: { default: 1, "gpt_0.125全模型甩卖": 0.125 },
+      data: [{ model_name: "solo", model_ratio: 37.5, billing_mode: "tiered_expr", billing_expr: 'tier("standard", p * 2 + c * 10)' }],
+    })
+    if (path === "/api/desktop/keys") return Response.json({ success: true, data: {
+      items: [{ masked_key: _internal.maskKey(auth.key), group: "gpt_0.125全模型甩卖" }], total: 1,
+    } })
+    throw new Error(`unexpected request ${url}`)
+  }
+  const models = await (await plugin()).provider.models({ models: {} }, { auth })
+  // 授权时存的 "old-group" 站点价目表里没有：按 Key 读到的实时分组才决定倍率。
+  assert.equal(models.solo.cost.input, 2 * 0.125)
+  assert.equal(models.solo.cost.output, 10 * 0.125)
+  assert.ok(paths.includes("/api/desktop/keys"))
+})
+
+test("a price list the site refuses leaves the model list standing", async () => {
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    if (path === "/v1/models") return Response.json({ data: [{ id: "plain" }] })
+    if (path === "/api/pricing") throw new Error("blocked")
+    throw new Error(`unexpected request ${url}`)
+  }
+  const models = await (await plugin()).provider.models({ models: {} }, { auth })
+  assert.ok(models.plain)
+  assert.equal(models.plain.cost.input, 0)
+})
+
+test("protocol detection reports every probe to the usage ledger", async () => {
+  const rows = []
+  const hooks = await KunRouterPlugin({ magpie: {
+    option: (_, key) => ({ registration_entry: false, detect_protocols: true })[key],
+    usage: (provider, call) => rows.push({ provider, ...call }),
+  } })
+  globalThis.fetch = async (url) => {
+    const path = new URL(url).pathname
+    if (path === "/v1/models") return Response.json({ data: [{ id: "chatter" }, { id: "declared" }] })
+    // 站点已经声明过端点的模型不花探测的钱。
+    if (path === "/api/pricing") return Response.json({ data: [
+      { model_name: "declared", model_ratio: 1, supported_endpoint_types: ["anthropic"] },
+    ] })
+    if (path.endsWith("/chat/completions")) return Response.json({ choices: [] })
+    return new Response("", { status: 404 })
+  }
+  const models = await hooks.provider.models({ models: {} }, { auth })
+  assert.equal(models.chatter.api.npm, "@ai-sdk/openai-compatible")
+  assert.equal(models.declared.api.npm, "@ai-sdk/anthropic")
+  assert.equal(rows.length, 4) // 只有未声明的 chatter 被探测
+  assert.equal(rows.every((row) => row.model === "chatter"), true)
+  for (const row of rows) {
+    assert.equal(row.provider, "kunrouter")
+    assert.equal(row.kind, "protocol_probe")
+    assert.equal(row.model, "chatter")
+    assert.equal(typeof row.status, "number")
+    assert.equal(typeof row.ms, "number")
+  }
+})
+
+test("every option speaks every language the window has", async () => {
+  const hooks = await plugin()
+  assert.equal(hooks.auth.options.length, 4)
+  for (const option of hooks.auth.options) {
+    assert.equal(typeof option.label, "string")
+    assert.equal(option.default !== undefined, true)
+    for (const lang of ["en", "zh-TW", "ja", "de"]) {
+      assert.ok(option.labels?.[lang], `${option.key} label ${lang}`)
+      assert.ok(option.descriptions?.[lang], `${option.key} description ${lang}`)
+    }
+  }
+  const detect = hooks.auth.options.find((o) => o.key === "detect_protocols")
+  assert.equal(detect.default, false)
+  for (const lang of ["en", "zh-TW", "ja", "de"]) assert.ok(detect.confirms?.[lang], `confirm ${lang}`)
 })

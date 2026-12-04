@@ -2,6 +2,48 @@
 
 本文件记录主要版本变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.11.0] - 2026-12-04
+
+### 新增
+- **额度卡「重新签发密钥」按钮**（只有浏览器授权的账号）：先确认，再调站点新开的 `POST /api/desktop/keys/rotate`，站点按令牌认出本机这台安装、原地换掉它那把 Key（控制台里还是同一行），插件把新 Key 写回 Magpie，旧 Key 立刻失效。路径和请求体都不带 Key id，插件签不到别的设备；在控制台删了 Key 之后同一条路也能签回来。
+- **401 自动恢复改走重签**：浏览器授权的账号 `/v1` 返回 401 时，插件用 `POST /api/desktop/keys/rotate` 重签本机这把再重试，和卡片按钮同一条路，不会在控制台里多出一把「Magpie」Key。手工填的整账号令牌仍走老路 `POST /api/desktop/keys` 新建（那种令牌建得出 Key）。
+### 变更
+- **README「站点侧权限」改写**：0.10.2 的说明（浏览器令牌签不了 Key）对应的服务端现在补上了 `/desktop/keys/rotate` 和它在 Magpie 令牌允许列表里的两条只读路由。更老的站点没有这条接口时，插件不报错乱建 Key，只提示到控制台处理。
+- **重签回来的分组只认站点回的**：`reissueOwnKey` 不再拿授权时的 `metadata.group` 顶上。那个值只是授权瞬间的快照，用户之后在控制台改过分组，用它写回会把错误的分组记进账号；站点没回分组就保持原样。
+- **控制台禁用的 Key 不会被打回启用**：站点若返回 409 `DESKTOP_KEY_DISABLED`（用户自己关掉了这把 Key），插件按「签不出来」处理，进和 404 一样的 60 秒冷却，失败提示里指到控制台「令牌」页，不反复重试、也不假装成功。
+- 老版本的授权账号没有 `metadata.mode`，按主 key 的形状认（`sk-` 开头是浏览器授权，否则是手工令牌），所以升级后按钮和自动恢复都接得上。
+
+### 验证
+- `provider.test.mjs` 新增两条卡片测试和一条自动恢复断言：重签只打 `/api/desktop/keys/rotate`、`Bearer` 是访问令牌、请求体是 `{}`、新 Key 遮罩后才上卡片、`auth.set` 写回 `key`/`metadata.apiKey`/`apiKeyId` 且保留访问令牌；站点 404 和手工令牌两条路都不乱建 Key。按「把实现破坏后变红」验过（改错路径、去掉写回、去掉 mode 形状兜底，各自变红）。
+- 服务端（`D:\clawWorkSpeace\new-api`）`TestMagpieAccessTokenManagesItsOwnKey` 通过：本机原行换 Key、计数不变、旧 Key 消失；列表只回本机这一把、读别的 Key 是 403；同账号第二台设备的令牌只签它自己那把；带 `desktop_keys:write` 的普通后台令牌被拒；被禁用的 Key 返回 409 `DESKTOP_KEY_DISABLED` 且状态不变；PAT 失效后拒绝。`TestRotateMagpieAPITokenWithOneConnection` 用 `SQL_MAX_OPEN_CONNS=1` 的 SQLite 验证事务内计数不会自锁（把计数换回全局 `DB` 后该测试 30 秒超时，换回事务句柄后通过）。`go test ./middleware ./controller ./router` 全绿，`go build ./...`、`gofmt -l`、Windows/Linux `go vet` 均通过；前端 `bunx vitest run src/features/auth/desktop src/features/usage-logs/audit`（101 项）与 `bun run typecheck` 通过。
+- `npm test` 通过（75 项），含分组兜底和 409 两条新断言。
+
+## [0.10.2] - 2026-12-04
+
+### 新增
+- **额度卡「打开控制台」按钮**：`auth.usage` 返回 `actions`，`auth.action` 处理点击，点了在浏览器打开 `https://wcnmb.si/console`（Magpie v0.1.5169 起；`input.magpie.cardActions` 说出宿主认这个，老宿主不显示按钮）。只打开 `https:` 页面；本地联调的非 https 地址只写在消息里。TUI（`a`）、菜单栏面板和 `magpie quota action kunrouter open-console` 都能按。
+
+### 变更
+- **更正：浏览器授权拿到的访问令牌签不了新 Key。** 实测站点对它打 `GET/POST /api/desktop/keys` 返回 403 `ACCESS_TOKEN_SCOPE_DENIED`（「Magpie authorization cannot access this route」），而 `/api/user/self`、`/api/subscription/*` 正常。原先 README 和 0.5.0 的说明承诺「删了 Key 后插件自动重签」对浏览器授权账号不成立。现在 README 写清：自动重签只对手工填入的后台访问令牌（权限整账号）有效；浏览器授权账号请用「打开控制台」在「令牌」页新建 Key 后重新登录。401 时的重签代码保留（手工令牌仍走这条路），只是它不再是浏览器授权账号的解法。
+- 因此没有把「重新签发密钥」做成卡片按钮：站点不放这个作用域，按钮按下去只会失败。等站点给 Magpie 应用的令牌放开 `/api/desktop/keys`，再加回来。
+
+### 验证
+- `provider.test.mjs` 新增三条卡片测试：只有宿主声明 `cardActions` 时才报按钮；三种账号（正常/只有 sk-/令牌过期）都只报「打开控制台」且 id、标签长度是宿主会保留的写法；`open-console` 返回的是 `https:` 地址，未知 id 报错不执行。三条都按「把实现破坏后变红」验过。
+- 真实 Magpie 0.1.5235：Usage 页卡片出现「打开控制台」，`magpie quota action kunrouter` 列出 `open-console`，`magpie quota action kunrouter open-console` 返回 `https://wcnmb.si/console`。
+- 实测站点：用浏览器授权的访问令牌打 `/api/desktop/keys` 得 403 `ACCESS_TOKEN_SCOPE_DENIED`；`/api/user/self`、`/api/status` 得 200。
+- `npm test` 通过（71 项）。
+
+## [0.10.1] - 2026-12-04
+
+### 变更
+- **宿主版本门槛**：`package.json` 增加 `engines.magpie: ">=0.1.4085"`。Magpie 从 v0.1.5515 起在更新插件时读这个字段（`internal/plugin/needs.go`），机器上的 Magpie 太老就留在旧版插件，不会被装上一个跑不动的版本；更老的 Magpie 忽略该字段，行为不变。
+- **「走直连域名」画到账号下面**：`direct_api` 管的是整个插件的请求地址，加上 `placement: "top"`（Magpie #5269，v0.1.2985 起），编辑器把它画在账号与 Routing 之间，而不是混在模型开关里；老版本忽略该字段，照旧画在模型下面。
+
+### 验证
+- 新增 `package.test.mjs`：`engines.magpie` 必须是 Magpie 认的 `>=x.y.z` 形式，且 `x-kunrouter-client` 报的 `VERSION` 与 `package.json` 一致。
+- `provider.test.mjs` 增加选项断言：只有 `direct_api` 带 `placement: "top"`，且所有选项 key 与 placement 都是 Magpie 的宿主会保留的写法。
+- `npm test` 通过（69 项）。
+
 ## [0.10.0] - 2026-11-30
 
 ### 新增

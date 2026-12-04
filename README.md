@@ -23,7 +23,7 @@ magpie plugin add ./opencode-kunrouter-auth
 
 ### 控制台删了 Key？
 
-下次请求 401 时插件会用访问令牌自动重签一把同名 Key 并写回 Magpie，不需要重新授权；访问令牌也失效才需要重登。
+在「令牌」页新建一把 `sk-`，再按下面「想换一把 Key？」填进来，或者直接重新登录。浏览器授权的账号也可以点额度卡上的「重新签发密钥」（服务器要已支持 `POST /api/desktop/keys/rotate`，见下方「站点侧权限」）。
 
 ### 想换一把 Key？
 
@@ -33,16 +33,32 @@ magpie plugin add ./opencode-kunrouter-auth
 magpie plugin login kunrouter
 ```
 
-只想换 `sk-`、不想再填访问令牌：在控制台删掉旧 Key，下次请求 401 时插件会自动重签一把同名 Key 并写回 Magpie。
+只想换 `sk-`、不想再填访问令牌：浏览器授权的账号点额度卡上的「重新签发密钥」，站点把本机这把 Key 换成新的、旧的同时作废，插件自己写回账号。手工填的账号没有这个按钮（那把访问令牌重签出来是控制台里另一把新 Key，本机这把不动），请到控制台「令牌」页处理。
+
+### 站点侧权限
+
+浏览器授权拿到的是站点签给 Magpie 应用的访问令牌。它被限制在 `/api` 的只读部分（`/api/user/self`、`/api/subscription/*`、`/api/status`），外加本机这把 API 密钥的读写：
+
+- `GET /api/desktop/keys`、`GET /api/desktop/keys/:id`：额度卡读本机这把 Key 的实时分组；列表只有它自己这一把，读别的 Key 是 403，账户里其他密钥的名称、分组和额度不会因此暴露；
+- `POST /api/desktop/keys/rotate`：重签本机这把 Key。路径里不带 Key id，站点按令牌认出是哪台安装，别人的设备碰不到；同一行原地换 Key，控制台不会多出一把；用户在控制台删掉这把 Key 后，同一条路也能签回来。用户在控制台**禁用**了这把 Key 时站点返回 409 `DESKTOP_KEY_DISABLED`，不会悄悄启用，要去控制台自己打开。
+
+更老的站点没有 `/rotate`（404），插件会退回「打开控制台」，让用户在「令牌」页处理。手工填的、后台安全设置生成的访问令牌仍走老路 `POST /api/desktop/keys` 新建一把，因为那种令牌权限是整账号。
 
 ## 选项
 
+`package.json` 的 `engines.magpie` 写明本插件要 Magpie `>=0.1.4085`（多协议端点从这一版起被宿主认）；更老的 Magpie 的更新会留在旧版本，不会装上跑不动的版本。
+
 | 选项 | 默认 | 干什么 |
 | --- | --- | --- |
-| `direct_api` | 开 | 模型请求走 `direct.wcnmb.fun`，绕开 Cloudflare 的 100 秒上限；关掉走 `wcnmb.si/v1` |
+| `direct_api` | 开 | 模型请求走 `direct.wcnmb.fun`，绕开 Cloudflare 的 100 秒上限；关掉走 `wcnmb.si/v1`。管的是整个插件的请求地址，所以在 Magpie 里画在账号下面、路由上面（`placement: "top"`） |
 | `period_window` | 开 | 显示全部订阅额度和滚动窗口；关掉隐藏辅助明细，仍保留当前参与路由的额度 |
 | `registration_entry` | 开 | 登录页显示注册入口；邀请码不可用时自动隐藏，关掉完全不提注册 |
 | `detect_protocols` | 关 | 站点没在价目表里声明端点时，为每个模型发一次最小真实请求，试出它支持 Chat、Responses、Anthropic 还是 Gemini；会消耗极少量额度 |
+
+额度卡上还有两个按钮（Magpie v0.1.5169 起，`auth.action`；老版本不显示）：
+
+- **打开控制台**：在浏览器里打开 `https://wcnmb.si/console`，用来登录、充值或新建 Key。插件只打开 `https:` 页面；
+- **重新签发密钥**（只有浏览器授权的账号有）：先问一句确认，然后把本机这把 Key 换掉、写回 Magpie；正在用旧 Key 的其他程序要重新填。手工填的账号没有这个按钮。
 
 四个选项都带英文、繁體中文、日文、德文；标签跟着窗口语言走。
 

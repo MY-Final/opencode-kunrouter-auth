@@ -16,7 +16,7 @@ const SITE =
 const API =
   process.env.KUNROUTER_API?.replace(/\/+$/, "") ||
   "https://direct.wcnmb.fun" // 直连 /v1，不受 CF 超时限制
-const VERSION = "0.10.0"
+const VERSION = "0.11.0"
 const MAGPIE_CLIENT_ID = "magpie"
 const ICON_URL = "https://raw.githubusercontent.com/MY-Final/opencode-kunrouter-auth/main/assets/kunrouter-icon.png"
 // 活动邀请码。改活动时优先用环境变量覆盖，不用改代码发版。
@@ -754,24 +754,60 @@ function routeWindows(wallet, subscriptions, preference, known) {
   return null
 }
 
-// 用户在控制台删掉 Key 后，插件手里的 sk- 立刻失效，但访问令牌还在。
-// 用访问令牌重签一把同名 Key，再把新凭据写回 Magpie，下一次请求就能接着用。
+// 用户在控制台删掉 Key 后，插件手里的 sk- 立刻失效。
+// 浏览器授权拿到的访问令牌能重签**本机这把** Key：站点为此开了
+// POST /api/desktop/keys/rotate（只认令牌自己那台安装，路径里不带 Key id，
+// 别人设备的 Key 碰不到），换出来的新 Key 顶掉旧的同一行。
+// 老站点还没上线这个接口时是 404/403，就签不出来；手工填的整账号令牌
+// 仍走老路 POST /api/desktop/keys 新建一把（见 recoverApiKey）。
 const RECOVERY_COOLDOWN_MS = 60 * 1000
 const recoveryAttempts = new Map() // 访问令牌 -> { at, promise }
 
-async function recoverApiKey(accessToken, group) {
+async function reissueOwnKey(accessToken, signal) {
+  const res = await fetch(`${SITE}/api/desktop/keys/rotate`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...authHeaders(accessToken) },
+    body: "{}",
+    signal: signal ?? AbortSignal.timeout(10000),
+  })
+  if (!res.ok) return null
+  const data = await responseJSON(res)
+  const key = typeof data?.key === "string" ? data.key.trim() : ""
+  if (!key.startsWith("sk-")) return null
+  // 分组只认站点回来的这个：授权时的快照可能早已过时，拿它顶替会把
+  // 错误的分组写回账号。站点没给就是空，调用方保留原样不动。
+  return { key, group: typeof data?.group === "string" ? data.group : "", id: data?.id }
+}
+
+// 手工填的账号：令牌就是账号的主 key（浏览器授权的主 key 是 sk- 密钥），
+// 或授权时就写下了 mode。老版本的账号没有 mode，靠 key 的形状认。
+function manualSignIn(auth) {
+  if (auth?.metadata?.mode === "token") return true
+  const key = typeof auth?.key === "string" ? auth.key.trim() : ""
+  return Boolean(key) && !key.startsWith("sk-")
+}
+
+async function recoverApiKey(accessToken, group, manual, signal) {
   if (!accessToken) return null
   const cached = recoveryAttempts.get(accessToken)
   if (cached && Date.now() - cached.at < RECOVERY_COOLDOWN_MS) {
     return cached.promise.catch(() => null)
   }
   const promise = (async () => {
+    // 浏览器授权拿到的令牌：只认重签本机这把。站点没有这个接口（老站点
+    // 404）就签不出来，别改成新建——那种令牌建不出 Key，还会每 60 秒试一次。
+    // 用户在控制台把这把 Key 禁了（409 DESKTOP_KEY_DISABLED）也不该重试；
+    // 抛出去让调用方按"没有可用的新密钥"处理，同样的 60 秒冷却。
+    if (!manual) {
+      return reissueOwnKey(accessToken, signal)
+    }
+    // 手工填的整账号令牌：老路，新建一把同名 Key，和首次授权一致。
     const res = await fetch(`${SITE}/api/desktop/keys`, {
       method: "POST",
       headers: { "content-type": "application/json", ...authHeaders(accessToken) },
       // group 为空时站点按账号默认分组签发，和首次授权一致。
       body: JSON.stringify({ name: "Magpie", group: group || undefined }),
-      signal: AbortSignal.timeout(10000),
+      signal: signal ?? AbortSignal.timeout(10000),
     })
     const data = await responseJSON(res)
     const key = typeof data?.key === "string" ? data.key.trim() : ""
@@ -780,6 +816,29 @@ async function recoverApiKey(accessToken, group) {
   })()
   recoveryAttempts.set(accessToken, { at: Date.now(), promise })
   return promise.catch(() => null)
+}
+
+// 额度卡上的按钮：宿主带着 input.magpie.cardActions 才有（Magpie v0.1.5169
+// 起），用户点了才跑，插件不会自己点。
+const CARD_CONSOLE = { id: "open-console", label: "打开控制台" }
+// 「重新签发」只对浏览器授权的账号报：令牌是本机安装的，站点让它重签
+// 本机那把（POST /api/desktop/keys/rotate）。手工填的令牌本身就是整账号
+// 权限，签出来的是另一把新 Key，意义不同，不给这个按钮。
+const CARD_REISSUE = {
+  id: "reissue-key",
+  label: "重新签发密钥",
+  confirm: "会作废当前这把 API 密钥，换一把新的写回 Magpie；正在用这把密钥的其他程序要重新填。",
+}
+
+// 控制台只认 https：host.js 只把 https 的 url 交给浏览器打开，
+// 本地联调（KUNROUTER_SITE=http://localhost:…）时给地址写在消息里就好。
+function consoleURL() {
+  try {
+    const url = new URL(`${SITE}/console`)
+    return url.protocol === "https:" ? url.href : ""
+  } catch {
+    return ""
+  }
 }
 
 // 把新 Key 写回 Magpie 的账号；写不进去也只是一次性生效，不影响这次请求。
@@ -814,6 +873,9 @@ export const KunRouterPlugin = async (input) => {
   const apiBase = () => (opt("direct_api", true) ? API : SITE)
   // Magpie 用 0 让目录和用户设置决定窗口；OpenCode 旧版的 0 会关闭自动压缩，保留其兼容默认值。
   const contextFallback = input?.magpie ? baseModel.limit.context : 128000
+  // The host's SDK, through which a card action writes the new sign-in back
+  // (auth.set): the same client the loader uses, kept for the whole plugin.
+  const sdk = input?.client
   // 协议探活（可选，默认关）：一次探测是一次真实的小请求，
   // 花掉的钱报进 Magpie 的用量账本，别让「探测」在账单上凭空出现。
   const detectProtocols = createProtocolDetector({
@@ -885,6 +947,9 @@ export const KunRouterPlugin = async (input) => {
           de: "Anfragen gehen standardmäßig an KunRouters direkte Domain, damit lange Antworten nicht am 100-Sekunden-Limit von Cloudflare abreißen. Aus: über die Hauptseite.",
         },
         default: true,
+        // 管的是整个插件的请求地址，不是某个模型：Magpie（#5269）把它画在
+        // 账号下面、Routing 上面，老版本忽略这个字段，照旧画在模型下面。
+        placement: "top",
       },
       {
         key: "period_window",
@@ -1085,7 +1150,7 @@ export const KunRouterPlugin = async (input) => {
           }
           // Key 被控制台删掉后 /v1 会直接 401。访问令牌还能用就重签一把再试。
           if (res.status === 401 && !signal?.aborted) {
-            const recovered = await recoverApiKey(tokenOf(auth), auth?.metadata?.group)
+            const recovered = await recoverApiKey(tokenOf(auth), auth?.metadata?.group, manualSignIn(auth))
             if (recovered?.key) {
               key = recovered.key
               await saveRecoveredAuth(client, auth, recovered)
@@ -1123,11 +1188,18 @@ export const KunRouterPlugin = async (input) => {
       const windows = []
       const showSubscriptions = opt("period_window", true)
 
+      // 卡片按钮：宿主不认识这个字段就一条都不报（老 Magpie 的卡片没有按钮）。
+      // 「重新签发」跟账号走：浏览器授权的令牌能重签本机这把。
+      const cardActions = () =>
+        input?.magpie?.cardActions
+          ? [{ ...CARD_CONSOLE }, ...(token && !manualSignIn(auth) ? [{ ...CARD_REISSUE }] : [])]
+          : undefined
+
       // 只填了 sk- 的账号到这儿为止。
-      if (!token) return { plan: "API 密钥", windows }
+      if (!token) return { plan: "API 密钥", windows, actions: cardActions() }
 
       if (self.error && (self.expired || subscriptionData?.error)) {
-        const out = { windows }
+        const out = { windows, actions: cardActions() }
         if (self.expired) out.signIn = "expired"
         if (!windows.length) out.error = self.error
         return out
@@ -1291,6 +1363,7 @@ export const KunRouterPlugin = async (input) => {
         signIn: "kept",
         ...(until ? { until: new Date(until * 1000).toISOString() } : {}),
         windows,
+        actions: cardActions(),
       }
     },
 
@@ -1336,6 +1409,49 @@ export const KunRouterPlugin = async (input) => {
         credit: credit || undefined,
         message: message || (body?.data?.checkin_date ? `已签到 ${body.data.checkin_date}` : "签到完成"),
       }
+    },
+
+    // 额度卡上的按钮，只在用户点了才跑（Magpie v0.1.5169 起；
+    // input.magpie.cardActions 说出宿主认这个）。返回的 url 宿主只开 https。
+    async action(getAuth, _provider, { id, signal } = {}) {
+      const auth = await getAuth()
+      if (id === CARD_CONSOLE.id) {
+        const url = consoleURL()
+        if (!url) return { message: `控制台：${SITE}/console（本机 Magpie 只打开 https 页面）` }
+        return { message: "已打开控制台", url }
+      }
+      if (id === CARD_REISSUE.id) {
+        const token = tokenOf(auth)
+        if (!token || manualSignIn(auth)) {
+          throw new Error("这把账号是手工填的访问令牌，没有可重签的本机密钥；到控制台「令牌」页处理")
+        }
+        const recovered = await reissueOwnKey(token, requestSignal(signal))
+        if (!recovered?.key) {
+          throw new Error("站点没有签出新密钥（服务器还没更新、这把密钥在控制台被禁用，或令牌已失效）；到控制台「令牌」页处理")
+        }
+        if (!sdk?.auth?.set) {
+          // The site has already replaced the key; only the account still holds
+          // the old one. Say so, since this is the one case the host cannot fix.
+          return { message: `已签发新密钥 ${maskKey(recovered.key)}，但 Magpie 没有让它写回账号，请重新登录一次` }
+        }
+        // host.js 写不进去会 throw，那张卡上就报这次失败（插件宿主的日志里也有）。
+        await sdk.auth.set({
+          path: { id: PROVIDER },
+          body: {
+            type: "api",
+            key: recovered.key,
+            accountId: auth?.accountId,
+            metadata: {
+              ...(auth?.metadata ?? {}),
+              apiKey: recovered.key,
+              ...(recovered.group ? { group: recovered.group } : {}),
+              ...(recovered.id != null ? { apiKeyId: recovered.id } : {}),
+            },
+          },
+        })
+        return { message: `已签发新密钥 ${maskKey(recovered.key)}，旧密钥已作废` }
+      }
+      throw new Error(`KunRouter 没有这个卡片按钮：${id}`)
     },
   },
 
@@ -1417,7 +1533,9 @@ export const _internal = {
   inviteCodeState,
   isAllowedAuthorizationURL,
   maskKey,
+  manualSignIn,
   recoverApiKey,
+  reissueOwnKey,
   siteStatus,
   stableInstallationId,
   startBrowserAuthorization,

@@ -144,7 +144,35 @@ assert.equal(
   "sk-browser_api_key",
 )
 
-// 控制台删掉 Key 后，用访问令牌重签一把，并把分组带上。
+// 浏览器授权：用访问令牌重签本机这把，站点原地换 Key，路径里不带 Key id。
+let rotateURL = ""
+globalThis.fetch = async (url, init = {}) => {
+  rotateURL = String(url)
+  assert.equal(init.method, "POST")
+  assert.equal(String(init.body), "{}")
+  return new Response(
+    JSON.stringify({
+      success: true,
+      data: { id: 88, name: "Magpie", key: "sk-recovered_key", group: "vip", models: [] },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  )
+}
+const recovered = await _internal.recoverApiKey("nap_browser_access", "vip", false)
+assert.equal(rotateURL, "https://wcnmb.si/api/desktop/keys/rotate")
+assert.deepEqual(recovered, { key: "sk-recovered_key", group: "vip", id: 88 })
+
+// 站点没回 group 时不给分组：授权时的 "vip" 只是快照，拿它顶替会把
+// 已经改过的分组写回账号。空串让调用方保留原值。
+globalThis.fetch = async () =>
+  new Response(
+    JSON.stringify({ success: true, data: { id: 90, key: "sk-no_group" } }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  )
+const noGroup = await _internal.recoverApiKey("nap_no_group", "vip", false)
+assert.deepEqual(noGroup, { key: "sk-no_group", group: "", id: 90 })
+
+// 手工填的整账号令牌：老路，新建一把同名 Key。
 let keyCreateBody
 globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith("/api/desktop/keys")) {
@@ -152,17 +180,17 @@ globalThis.fetch = async (url, init = {}) => {
     return new Response(
       JSON.stringify({
         success: true,
-        data: { id: 88, name: "Magpie", key: "sk-recovered_key", group: "vip", models: [] },
+        data: { id: 89, name: "Magpie", key: "sk-manual_key", group: "vip", models: [] },
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     )
   }
   throw new Error(`unexpected fetch: ${url}`)
 }
-const recovered = await _internal.recoverApiKey("nap_browser_access", "vip")
-assert.deepEqual(recovered, { key: "sk-recovered_key", group: "vip", id: 88 })
+const manualRecovered = await _internal.recoverApiKey("manual_pat", "vip", true)
+assert.deepEqual(manualRecovered, { key: "sk-manual_key", group: "vip", id: 89 })
 assert.deepEqual(keyCreateBody, { name: "Magpie", group: "vip" })
-assert.equal(await _internal.recoverApiKey("", "vip"), null)
+assert.equal(await _internal.recoverApiKey("", "vip", false), null)
 
 // #11 收紧授权路径：信任域上的非授权路径不再放行。
 assert.equal(_internal.isAllowedAuthorizationURL("https://wcnmb.si/anything"), false)

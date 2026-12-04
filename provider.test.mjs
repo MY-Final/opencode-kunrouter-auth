@@ -395,17 +395,19 @@ test("Request headers and signal survive the loader and streaming uploads are no
 
 test("key recovery after direct-domain failure retries the working main site", async () => {
   const hooks = await plugin()
-  const loader = await hooks.auth.loader(async () => ({ ...auth, metadata: { ...auth.metadata, accessToken: "pat-fallback-recovery" } }))
+  const loader = await hooks.auth.loader(async () => ({ ...auth, metadata: { ...auth.metadata, accessToken: "pat-fallback-recovery", mode: "browser" } }))
   const paths = []
   globalThis.fetch = async (url, init) => {
     paths.push(String(url))
     if (String(url).startsWith("https://direct.wcnmb.fun")) throw new Error("direct unavailable")
-    if (String(url).endsWith("/api/desktop/keys")) return Response.json({ success: true, data: { key: "sk-new" } })
+    // 浏览器令牌的恢复只走重签本机这把，不会新建 Key。
+    if (String(url).endsWith("/api/desktop/keys/rotate")) return Response.json({ success: true, data: { key: "sk-new" } })
     return new Response("", { status: init.headers.get("authorization") === "Bearer sk-new" ? 200 : 401 })
   }
   const result = await loader.fetch("https://direct.wcnmb.fun/v1/responses", { method: "POST", body: "{}" })
   assert.equal(result.status, 200)
   assert.equal(paths.filter((url) => url.startsWith("https://direct.wcnmb.fun")).length, 1)
+  assert.equal(paths.includes("https://wcnmb.si/api/desktop/keys"), false, "a browser PAT never mints a second key")
 })
 
 test("streaming usage, cached tokens, tool calls and charge fields pass through unchanged", async () => {
@@ -531,6 +533,26 @@ test("protocol detection reports every probe to the usage ledger", async () => {
   }
 })
 
+test("direct_api is an option about the whole plugin, so it sits on top", async () => {
+  const hooks = await plugin()
+  const direct = hooks.auth.options.find((o) => o.key === "direct_api")
+  assert.equal(direct.placement, "top")
+  // magpie 只认 "top"；别的值会留在模型下面，别顺手给每个选项都标。
+  for (const option of hooks.auth.options) {
+    if (option.key !== "direct_api") assert.equal(option.placement, undefined, option.key)
+  }
+})
+
+test("every option key and placement is one magpie keeps", async () => {
+  // magpie 的 host.js 只收 [a-z0-9_-]{1,40} 的 key，placement 只认 "top"，
+  // 别的拼写会被静默丢掉，选项就悄悄消失或落回模型下面。
+  const hooks = await plugin()
+  for (const option of hooks.auth.options) {
+    assert.match(option.key, /^[a-z0-9_-]{1,40}$/)
+    if (option.placement !== undefined) assert.equal(option.placement, "top")
+  }
+})
+
 test("every option speaks every language the window has", async () => {
   const hooks = await plugin()
   assert.equal(hooks.auth.options.length, 4)
@@ -545,4 +567,171 @@ test("every option speaks every language the window has", async () => {
   const detect = hooks.auth.options.find((o) => o.key === "detect_protocols")
   assert.equal(detect.default, false)
   for (const lang of ["en", "zh-TW", "ja", "de"]) assert.ok(detect.confirms?.[lang], `confirm ${lang}`)
+})
+
+// ---- 卡片按钮（auth.usage 的 actions / auth.action）-----------------------------
+// 宿主带着 input.magpie.cardActions 才有按钮；老宿主没有这个字段，只当没声明。
+const cardPlugin = (magpie = {}, client) => KunRouterPlugin({ magpie: { option: (_, key) => ({ registration_entry: false })[key], ...magpie }, ...(client ? { client } : {}) })
+const cardAuth = { type: "api", key: "sk-abcdefghijkl", metadata: { accessToken: "pat-card", group: "vip", mode: "browser" } }
+const tokenAuth = { type: "api", key: "pat-card", metadata: { accessToken: "pat-card", group: "vip", mode: "token" } }
+
+test("a card names the console, only where the host has card actions", async () => {
+  serveUsage()
+  const linked = await cardPlugin({ cardActions: true })
+  const usage = await linked.auth.usage(async () => cardAuth)
+  assert.deepEqual(usage.actions.map((a) => a.id), ["open-console", "reissue-key"])
+  const console0 = usage.actions[0]
+  // host.js 只认 [a-z0-9_-]{1,40} 的 id、40 字的标签、300 字的确认语；
+  // 超出的会被静默丢掉，按钮就不见了。
+  assert.match(console0.id, /^[a-z0-9_-]{1,40}$/)
+  assert.ok(console0.label.length > 0 && console0.label.length <= 40)
+  assert.equal(console0.confirm, undefined)
+  // 「重新签发」要用户确认，确认语也守 300 字上限。
+  const reissue = usage.actions[1]
+  assert.match(reissue.id, /^[a-z0-9_-]{1,40}$/)
+  assert.ok(reissue.label.length > 0 && reissue.label.length <= 40)
+  assert.ok(reissue.confirm.length > 0 && reissue.confirm.length <= 300)
+
+  // 只填了 sk- 的账号、访问令牌失效的账号，卡片仍能给「打开控制台」：
+  // 它不需要任何凭据，控制台本身让人重新登录。没有访问令牌就没有可重签的。
+  const keyOnly = await linked.auth.usage(async () => ({ type: "api", key: "sk-abcdefghijkl", metadata: {} }))
+  assert.deepEqual(keyOnly.actions.map((a) => a.id), ["open-console"])
+  globalThis.fetch = async () => Response.json({}, { status: 401 })
+  const expired = await linked.auth.usage(async () => cardAuth)
+  assert.equal(expired.signIn, "expired")
+  assert.deepEqual(expired.actions.map((a) => a.id), ["open-console", "reissue-key"])
+
+  // 手工填的整账号令牌没有「重新签发」：那把令牌重签出来是另一把新 Key，
+  // 本机的这把不动，和按钮说的「作废当前这把」不是一回事。
+  const manual = await linked.auth.usage(async () => tokenAuth)
+  assert.deepEqual(manual.actions.map((a) => a.id), ["open-console"])
+  // 老版本的浏览器授权账号没有 mode：主 key 是 sk- 密钥，仍算浏览器授权。
+  const legacy = await linked.auth.usage(async () => ({ type: "api", key: "sk-abcdefghijkl", metadata: { accessToken: "pat-legacy", group: "vip" } }))
+  assert.deepEqual(legacy.actions.map((a) => a.id), ["open-console", "reissue-key"])
+  // 老版本手工填的账号同样没有 mode：主 key 就是那把访问令牌，不是可重签的。
+  const oldManual = await linked.auth.usage(async () => ({ type: "api", key: "pat-old-manual", metadata: {} }))
+  assert.deepEqual(oldManual.actions.map((a) => a.id), ["open-console"])
+
+  // 老宿主（没有 cardActions）一条按钮都不报，免得报了个没人能点的。
+  serveUsage()
+  const old = await cardPlugin()
+  assert.equal((await old.auth.usage(async () => cardAuth)).actions, undefined)
+})
+
+test("the console button opens an https page, and an unknown id runs nothing", async () => {
+  const hooks = await cardPlugin({ cardActions: true })
+  const r = await hooks.auth.action(async () => cardAuth, {}, { id: "open-console" })
+  assert.equal(r.url, "https://wcnmb.si/console")
+  assert.equal(new URL(r.url).protocol, "https:")
+  assert.ok(r.message.length > 0)
+  // host.js 只把 https 交给浏览器；本地联调的非 https 地址只写在消息里。
+  const bad = await hooks.auth.action(async () => cardAuth, {}, { id: "refill-wallet" })
+    .then(() => null, (e) => e)
+  assert.match(bad.message, /没有这个卡片按钮/)
+})
+
+test("reissuing asks the site for this installation's key and writes it back", async () => {
+  const calls = []
+  let written = null
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method, auth: init?.headers?.authorization, body: init?.body })
+    if (String(url).endsWith("/api/desktop/keys/rotate")) {
+      // The route names no key: the PAT alone says which installation's key.
+      return Response.json({ success: true, data: { id: 42, key: "sk-fresh-key-xyz", group: "vip" } })
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  const client = { auth: { set: async (opts) => { written = opts; return { data: true } } } }
+  const hooks = await cardPlugin({ cardActions: true }, client)
+  const r = await hooks.auth.action(async () => cardAuth, {}, { id: "reissue-key" })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, "https://wcnmb.si/api/desktop/keys/rotate")
+  assert.equal(calls[0].method, "POST")
+  assert.equal(calls[0].auth, "Bearer pat-card", "the browser PAT signs the reissue, not the dead sk- key")
+  assert.equal(calls[0].body, "{}", "nothing in the body may name another key")
+  // 消息里是遮罩后的新 Key：整把密钥只写回账号，不出现在卡片上。
+  assert.match(r.message, /fres\*+-xyz/)
+  assert.equal(r.message.includes("sk-fresh-key-xyz"), false)
+  assert.equal(written.path.id, "kunrouter")
+  assert.equal(written.body.type, "api")
+  assert.equal(written.body.key, "sk-fresh-key-xyz")
+  assert.equal(written.body.accountId, undefined)
+  assert.equal(written.body.metadata.apiKey, "sk-fresh-key-xyz")
+  assert.equal(written.body.metadata.accessToken, "pat-card", "the access token stays with the account")
+  assert.equal(written.body.metadata.group, "vip")
+  assert.equal(written.body.metadata.apiKeyId, 42)
+})
+
+test("a host that cannot write a sign-in is told the key changed anyway", async () => {
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/desktop/keys/rotate")) {
+      return Response.json({ success: true, data: { id: 42, key: "sk-fresh-key-xyz", group: "vip" } })
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  // 老宿主（或别的实现）没给 input.client：站点已经换了 Key，账号里还是旧的。
+  const hooks = await cardPlugin({ cardActions: true })
+  const r = await hooks.auth.action(async () => cardAuth, {}, { id: "reissue-key" })
+  assert.match(r.message, /没有让它写回账号/)
+  assert.match(r.message, /fres\*+-xyz/)
+})
+
+test("a reissue the account cannot keep says so instead of pretending", async () => {
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/desktop/keys/rotate")) {
+      return Response.json({ success: true, data: { id: 42, key: "sk-fresh-key-xyz", group: "vip" } })
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  // host.js 的 auth.set 在写不进去时 throw（plugin-auth.json 被别的程序占着）。
+  // 密钥确实换了，账号里还是旧的：消息要说出来，不能让人以为能用。
+  const client = { auth: { set: async () => { throw new Error("plugin-auth.json is busy") } } }
+  const hooks = await cardPlugin({ cardActions: true }, client)
+  const failed = await hooks.auth.action(async () => cardAuth, {}, { id: "reissue-key" })
+    .then(() => null, (e) => e)
+  assert.ok(failed instanceof Error, "a write that throws reaches the host, not a cheerful message")
+  assert.match(failed.message, /busy/)
+})
+
+test("reissuing says so when the site has no such route, and a manual token cannot reissue", async () => {
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/desktop/keys/rotate")) {
+      return new Response(JSON.stringify({ success: false, message: "Not found" }), { status: 404, headers: { "content-type": "application/json" } })
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  const hooks = await cardPlugin({ cardActions: true })
+  const old = await hooks.auth.action(async () => cardAuth, {}, { id: "reissue-key" })
+    .then(() => null, (e) => e)
+  assert.match(old.message, /没有签出新密钥/)
+
+  // 站点拒绝是因为用户在控制台禁了这把 Key（409 DESKTOP_KEY_DISABLED）：
+  // 和 404 一样只是"签不出来"，同样进 60 秒冷却，不反复打站点；失败语里
+  // 点了控制台，用户知道去哪儿启用。
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/api/desktop/keys/rotate")) {
+      return Response.json(
+        { success: false, code: "DESKTOP_KEY_DISABLED", message: "This key was disabled in the console. Enable it there to sign in again." },
+        { status: 409 },
+      )
+    }
+    throw new Error(`unexpected request ${url}`)
+  }
+  const disabled = await hooks.auth.action(async () => cardAuth, {}, { id: "reissue-key" })
+    .then(() => null, (e) => e)
+  assert.match(disabled.message, /没有签出新密钥/)
+  assert.match(disabled.message, /控制台/)
+  assert.equal(disabled.message.includes("sk-"), false, "no key in the message")
+
+  // 手工令牌：连请求都不发，直接说清楚去哪儿处理。
+  let called = 0
+  globalThis.fetch = async () => { called++; throw new Error("should not be called") }
+  const manual = await hooks.auth.action(async () => tokenAuth, {}, { id: "reissue-key" })
+    .then(() => null, (e) => e)
+  assert.match(manual.message, /手工填的访问令牌/)
+  assert.equal(called, 0)
+  // 没有访问令牌的账号也一样。
+  const none = await hooks.auth.action(async () => ({ type: "api", key: "sk-abcdefghijkl", metadata: {} }), {}, { id: "reissue-key" })
+    .then(() => null, (e) => e)
+  assert.match(none.message, /手工填的访问令牌/)
 })
